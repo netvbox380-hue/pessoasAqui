@@ -183,3 +183,10 @@ test('existing expired receipt blocks repeat expiration and PUT retirement', asy
   assert.equal(db.committed.length, 0);
   assert.equal(db.statements.some(x => /UPDATE|INSERT INTO|DELETE FROM/.test(x.sql.replace('FOR UPDATE',''))), false);
 });
+
+test('legacy expiry refuses winner mode before any terminal write',async()=>{
+  const db=fakeDatabase({object:{...media,winner_mode:'true'}});
+  assert.equal((await expire(db)).code,'R2_WINNER_FINALIZER_REQUIRED');
+  assert.equal(db.statements.length,1);
+  assert.equal(db.committed.length,0);
+});
