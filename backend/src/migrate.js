@@ -103,6 +103,21 @@ async function main() {
   try {
     // 1. Auditoria e status de compatibilidade
     const queryFn = (sql, params) => pool.query(sql, params);
+    const withTransactionFn = async work => {
+      const client = await pool.connect();
+      let discard = false;
+      try {
+        await client.query('BEGIN');
+        const result = await work((sql, params) => client.query(sql, params));
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) { discard = true; }
+        throw error;
+      } finally {
+        client.release(discard);
+      }
+    };
     const status = await checkSchemaCompatibility(queryFn);
     const appliedSet = await getAppliedMigrations(queryFn);
 
@@ -144,7 +159,7 @@ async function main() {
       }
 
       console.log('\n[MIGRATION] Autorização confirmada. Executando migrações pendentes...');
-      const result = await runPendingMigrations(queryFn);
+      const result = await runPendingMigrations(queryFn, {withTransactionFn});
       console.log(`[MIGRATION] Sucesso: ${result.applied.length} migrações aplicadas: ${JSON.stringify(result.applied)}`);
     }
 
@@ -173,7 +188,7 @@ async function main() {
       }
 
       console.log(`\n[MIGRATION] Executando reversão da versão: ${targetRollbackVersion}...`);
-      await rollbackMigration(queryFn, targetRollbackVersion);
+      await rollbackMigration(queryFn, targetRollbackVersion, {withTransactionFn});
       console.log(`[MIGRATION] Reversão de ${targetRollbackVersion} concluída com sucesso.`);
     }
 
