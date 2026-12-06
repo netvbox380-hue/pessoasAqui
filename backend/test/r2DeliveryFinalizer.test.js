@@ -124,3 +124,11 @@ test('unknown legacy PUT window denies ACK before delete outbox insertion',async
   await assert.rejects(call(db),/R2_PUT_WINDOW_UNKNOWN/);
   assert.equal(db.steps.some(x=>x.sql.includes('INSERT INTO public.message_r2_delete_outbox')),false);
 });
+
+test('legacy ACK refuses winner mode even with delivered receipt',async()=>{
+  const db=fakeDb({object:{...obj,winner_mode:'true'},receipt:{recipient_identity:receiver,state:'DELIVERED'}});
+  const result=await call(db);
+  assert.equal(result.code,'R2_WINNER_FINALIZER_REQUIRED');
+  assert.equal(result.acknowledged,false);
+  assert.equal(db.steps.length,1);
+});
