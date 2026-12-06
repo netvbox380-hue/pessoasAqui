@@ -69,6 +69,13 @@ async function confirmInlineDelivery({ withTransaction, messageId, recipientIden
     return { success: false, statusCode: 400, code: 'INVALID_ARGUMENT' };
   }
   return withTransaction(async (tx) => {
+    // Lock order matches the staged R2 attach/finalizer. Never classify
+    // encrypted descriptors by their contents. Registry ownership decides.
+    const media = await tx(
+      'SELECT message_id FROM public.message_r2_objects WHERE message_id=$1 FOR UPDATE',
+      [messageId]
+    );
+    if (media.rowCount !== 0) return { success: false, statusCode: 409, code: 'R2_FINALIZER_REQUIRED' };
     const locked = await tx(
       `SELECT id, sender_identity, recipient_identity, ciphertext_payload, iv_nonce,
               expires_at, delivery_state, is_cancelled
@@ -141,6 +148,13 @@ async function expireInlineMessage({ withTransaction, messageId, noticeId }) {
     return { success: false, code: 'INVALID_ARGUMENT' };
   }
   return withTransaction(async (tx) => {
+    // Lock order matches the staged R2 attach/finalizer. Never classify
+    // encrypted descriptors by their contents. Registry ownership decides.
+    const media = await tx(
+      'SELECT message_id FROM public.message_r2_objects WHERE message_id=$1 FOR UPDATE',
+      [messageId]
+    );
+    if (media.rowCount !== 0) return { success: false, statusCode: 409, code: 'R2_FINALIZER_REQUIRED' };
     const locked = await tx(
       `SELECT id, sender_identity, recipient_identity, ciphertext_payload, iv_nonce,
               expires_at, delivery_state, is_cancelled
