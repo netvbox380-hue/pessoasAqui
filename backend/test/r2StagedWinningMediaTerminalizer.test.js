@@ -3,7 +3,7 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
 const {canonicalR2Action}=require('../src/r2ActionAuth');
-const {acknowledgeWinningR2Media:ack,cancelWinningR2Media:cancel,expireWinningR2Media:expire}=require('../src/r2StagedWinningMediaTerminalizer');
+const {acknowledgeWinningR2Media:ack,cancelWinningR2Media:cancel,expireWinningR2Media:expire,retireRevokedPairWinners:retirePair}=require('../src/r2StagedWinningMediaTerminalizer');
 const sender='AAAABBBBCCCCDDDD',recipient='1111222233334444';
 const messageId='winner-terminal-test';
 const objectKey='pending/12/34/12345678-1234-4234-8234-123456789abc';
@@ -28,11 +28,13 @@ function fixture(opts={}){
         calls.push({sql,p});
         const rows=(...v)=>({rowCount:v.length,rows:v});
         if(sql.includes('FROM public.identity_key_bindings'))return rows({public_key_spki:publicKey});
+        if(sql.includes('FROM public.connections')&&opts.revoked)return rows();
         if(sql.includes('FROM public.connections'))return rows({from_identity:sender,to_identity:recipient,is_mutual:true},{from_identity:recipient,to_identity:sender,is_mutual:true});
         if(sql.includes('INSERT INTO public.r2_action_nonces')){
           if(draft.nonces.includes(p.join(':')))return rows();
           draft.nonces.push(p.join(':'));return rows({nonce:p[1]});
         }
+        if(sql.includes('SELECT p.message_id FROM public.message_r2_objects'))return draft.envelope?rows({message_id:messageId}):rows();
         if(sql.includes('FROM public.message_r2_objects'))return rows({object_key:parentKey,state:'ATTACHED',r2_winner_attach_mode:true,sender_identity:sender,recipient_identity:recipient});
         if(sql.includes('FROM public.message_r2_winning_attempts'))return rows({object_key:objectKey,generation:2});
         if(sql.includes('FROM public.r2_physical_retirement_intents'))return draft.intent?rows({reason:draft.intent}):rows();
@@ -107,4 +109,31 @@ test('serialized ACK and cancel model commits just one terminal outcome',async()
   const db=fixture();
   const result=await Promise.all([ack({...ackArgs(),withTransaction:db.withTransaction}),cancel({...cancelArgs(),withTransaction:db.withTransaction})]);
   assert.equal(result.filter(x=>x.success).length,1);assert.equal(db.state.events,1);
+});
+
+const revokePair=db=>db.withTransaction(tx=>retirePair({tx,identityA:sender,identityB:recipient}));
+test('pair retirement refuses an existing connection before any media mutation',async()=>{
+  const db=fixture();
+  await assert.rejects(revokePair(db),/R2_PAIR_NOT_REVOKED/);
+  assert.equal(db.state.envelope,true);
+  assert.equal(db.calls.length,1);
+});
+test('revoked pair retires active and expired winners with exact terminal reason',async()=>{
+  for(const active of [true,false]){
+    const db=fixture({revoked:true,active});
+    assert.equal(await revokePair(db),1);
+    assert.equal(db.state.intent,active?'CANCELLED':'EXPIRED');
+    assert.equal(db.state.receipt,db.state.intent);
+    assert.equal(db.state.notice,active?0:1);
+    assert.equal(db.state.events,1);
+    assert.equal(await revokePair(db),0);
+    assert.equal(db.state.events,1);
+  }
+});
+test('pair retirement failure propagates and rolls back simulated transaction',async()=>{
+  const db=fixture({revoked:true,failIntent:true});
+  await assert.rejects(revokePair(db),/INTENT_DOWN/);
+  assert.equal(db.state.envelope,true);
+  assert.equal(db.state.receipt,null);
+  assert.equal(db.state.events,0);
 });
