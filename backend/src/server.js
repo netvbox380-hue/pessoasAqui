@@ -26,6 +26,7 @@ const {
   assertR2RevocationSchemaInTransaction,
   recordGuardedUnmarkRevocation
 } = require('./r2UnmarkRevocationGate');
+const {retireRevokedPairWinners} = require('./r2StagedWinningMediaTerminalizer');
 
 function verifyClientEcdsaSignature(publicKeyBase64, dataString, signatureBase64) {
   if (!publicKeyBase64 || !signatureBase64) return false;
@@ -2132,6 +2133,8 @@ app.post('/api/connections/unmark', async (req, res) => {
   // DELETE em connections e UPDATE de cancelamento em e2ee_messages sob o mesmo BEGIN ... COMMIT
   if (isPostgres()) {
     try {
+      if (r2RevocationEnabled && process.env.PESSOASAQUI_R2_WINNER_TERMINAL_TX_ENABLED === 'true' &&
+          typeof withTransaction !== 'function') throw Error('R2_WINNER_TRANSACTION_REQUIRED');
       const txRunner = (typeof withTransaction === 'function') ? withTransaction : async (cb) => cb(query);
       connectionRevision = await txRunner(async (txQuery) => {
         // A revogação usa o mesmo lock transacional de /connections/mark,
@@ -2149,6 +2152,16 @@ app.post('/api/connections/unmark', async (req, res) => {
               OR (LOWER(from_identity) = LOWER($2) AND LOWER(to_identity) = LOWER($1))`,
           [from, to]
         );
+
+        // Winner terminalization is separately gated; stage 30M alone
+        // remains compatible with migration 012. No extra SQL by default.
+        let retiredWinnerCount = 0;
+        if (r2RevocationEnabled && process.env.PESSOASAQUI_R2_WINNER_TERMINAL_TX_ENABLED === 'true') {
+          if (typeof withTransaction !== 'function') throw Error('R2_WINNER_TRANSACTION_REQUIRED');
+          retiredWinnerCount = await retireRevokedPairWinners({
+            tx:txQuery, identityA:from.toUpperCase(), identityB:to.toUpperCase()
+          });
+        }
 
         // 2. Cancelamento atômico das mensagens pendentes não entregues
         // Mensagens já entregues (is_delivered = TRUE) permanecem intocadas!
@@ -2168,7 +2181,7 @@ app.post('/api/connections/unmark', async (req, res) => {
           await recordGuardedUnmarkRevocation({
             txQuery,identityA:from,identityB:to,
             deletedConnectionRows:delRes.rowCount,
-            cancelledMessageRows:cancelRes.rowCount,
+            cancelledMessageRows:cancelRes.rowCount + retiredWinnerCount,
             enabled:true
           });
         }
