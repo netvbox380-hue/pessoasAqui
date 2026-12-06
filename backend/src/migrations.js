@@ -15,6 +15,14 @@
 const fs = require('fs');
 const path = require('path');
 
+// Explicit administrative allowlist. Staged SQL is never executable through
+// this runner, even when remote-owner authorization flags are supplied.
+const ADMIN_MIGRATIONS = new Set([
+  '001_initial_schema.sql',
+  '002_add_is_cancelled_to_e2ee_messages.sql',
+  '003_connection_monotonic_revisions.sql'
+]);
+
 const SCHEMA_STATUS = {
   COMPATIBLE: 'COMPATIBLE',
   MIGRATION_PENDING: 'MIGRATION_PENDING',
@@ -269,7 +277,7 @@ async function runPendingMigrations(queryFn, { withTransactionFn } = {}) {
   await ensureSchemaMigrationsTable(queryFn);
   const appliedSet = await getAppliedMigrations(queryFn);
 
-  const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
+  const files = fs.readdirSync(migrationsDir).filter(f => ADMIN_MIGRATIONS.has(f)).sort();
   const newlyApplied = [];
 
   for (const file of files) {
@@ -320,6 +328,9 @@ async function runPendingMigrations(queryFn, { withTransactionFn } = {}) {
 async function rollbackMigration(queryFn, targetVersion, { withTransactionFn } = {}) {
   const migrationsDir = path.resolve(__dirname, '../migrations');
   const file = `${targetVersion}.sql`;
+  if (!ADMIN_MIGRATIONS.has(file)) {
+    throw new Error('MIGRATION_NOT_ADMIN_APPROVED');
+  }
   const filePath = path.join(migrationsDir, file);
 
   if (!fs.existsSync(filePath)) {
