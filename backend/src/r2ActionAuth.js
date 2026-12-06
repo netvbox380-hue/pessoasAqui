@@ -22,7 +22,9 @@ const OPERATIONS = Object.freeze({
   R2_CONFIRM: ['messageId', 'objectKey', 'generation', 'contentSha256', 'contentBytes'],
   R2_ATTACH: ['messageId', 'objectKey', 'generation', 'contentSha256', 'contentBytes',
     'ciphertextDigest'],
-  R2_READ: ['messageId', 'objectKey']
+  R2_READ: ['messageId', 'objectKey'],
+  R2_ACK: ['messageId', 'objectKey'],
+  R2_CANCEL: ['messageId', 'objectKey']
 });
 const ID_PATTERN = /^[a-f0-9]{16}$/i;
 const UUID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
