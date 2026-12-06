@@ -16,7 +16,7 @@ const BASE = Object.freeze({
   is_cancelled: false
 });
 
-function fakeTx({ row = BASE, now = '2026-11-16T10:00:00Z', receipt = null, deletedRows = 1 } = {}) {
+function fakeTx({ row = BASE, now = '2026-11-16T10:00:00Z', receipt = null, deletedRows = 1, media = false } = {}) {
   const queries = [];
   let inserted = 0;
   let deleted = 0;
@@ -26,6 +26,7 @@ function fakeTx({ row = BASE, now = '2026-11-16T10:00:00Z', receipt = null, dele
     get deleted() { return deleted; },
     withTransaction: async fn => fn(async (sql, params) => {
       queries.push({ sql, params });
+      if (sql.includes('FROM public.message_r2_objects')) return { rows: media ? [{message_id: params[0]}] : [], rowCount: media ? 1 : 0 };
       if (sql.includes('FROM public.e2ee_messages WHERE id')) return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
       if (sql.includes('FROM public.message_delivery_receipts WHERE message_id')) return { rows: receipt ? [{ ...receipt }] : [] };
       if (sql.includes('clock_timestamp() AS now')) return { rows: [{ now }] };
@@ -151,4 +152,15 @@ test('storage deletion conflict throws for transactional rollback', async () => 
     }),
     /DELIVERY_TRANSITION_CONFLICT/
   );
+});
+
+test('inline ACK and expiry reject registered R2 media before envelope mutation', async () => {
+  const db = fakeTx({media:true});
+  const ack = await confirmInlineDelivery({withTransaction:db.withTransaction,messageId:'msg-1',recipientIdentity:'RECEIVER01'});
+  const expiry = await expireInlineMessage({withTransaction:db.withTransaction,messageId:'msg-1',noticeId:NOTICE});
+  assert.equal(ack.code,'R2_FINALIZER_REQUIRED');
+  assert.equal(expiry.code,'R2_FINALIZER_REQUIRED');
+  assert.equal(db.inserted,0);
+  assert.equal(db.deleted,0);
+  assert.ok(db.queries.every(q=>q.sql.includes('FROM public.message_r2_objects') && q.sql.includes('FOR UPDATE')));
 });
