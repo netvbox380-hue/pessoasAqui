@@ -36,7 +36,8 @@ async function confirmR2Delivery({
   return withTransaction(async tx => {
     const objects = await tx(
       `SELECT object_key, message_id, sender_identity, recipient_identity,
-              state, content_sha256, content_bytes
+              state, content_sha256, content_bytes,
+              to_jsonb(message_r2_objects)->>'r2_winner_attach_mode' AS winner_mode
          FROM public.message_r2_objects
         WHERE message_id=$1 FOR UPDATE`,
       [messageId]
@@ -45,6 +46,9 @@ async function confirmR2Delivery({
     if (!object) return { success: false, acknowledged: false, statusCode: 404, code: 'MEDIA_NOT_FOUND' };
     if (normalized(object.recipient_identity) !== normalized(authenticatedRecipientIdentity)) {
       return { success: false, acknowledged: false, statusCode: 403, code: 'NOT_RECIPIENT' };
+    }
+    if (object.winner_mode === 'true') {
+      return { success: false, acknowledged: false, statusCode: 409, code: 'R2_WINNER_FINALIZER_REQUIRED' };
     }
     validateOpaqueObjectKey(object.object_key);
 
@@ -158,13 +162,17 @@ async function expireR2Message({ withTransaction, messageId, noticeId }) {
   return withTransaction(async tx => {
     const objects = await tx(
       `SELECT object_key, message_id, sender_identity, recipient_identity,
-              state, content_sha256, content_bytes
+              state, content_sha256, content_bytes,
+              to_jsonb(message_r2_objects)->>'r2_winner_attach_mode' AS winner_mode
          FROM public.message_r2_objects
         WHERE message_id=$1 FOR UPDATE`,
       [messageId]
     );
     const object = objects.rows[0];
     if (!object) return { success: false, code: 'MEDIA_NOT_FOUND', statusCode: 404 };
+    if (object.winner_mode === 'true') {
+      return { success: false, acknowledged: false, statusCode: 409, code: 'R2_WINNER_FINALIZER_REQUIRED' };
+    }
     validateOpaqueObjectKey(object.object_key);
 
     // A committed receipt is authoritative and never overwritten.
