@@ -189,7 +189,7 @@ async function checkSchemaCompatibility(queryFn) {
  */
 async function ensureSchemaMigrationsTable(queryFn) {
   await queryFn(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
+    CREATE TABLE IF NOT EXISTS public.schema_migrations (
       version VARCHAR(64) PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
@@ -200,13 +200,11 @@ async function ensureSchemaMigrationsTable(queryFn) {
  * Retorna as migrações já registradas no banco
  */
 async function getAppliedMigrations(queryFn) {
-  try {
-    await ensureSchemaMigrationsTable(queryFn);
-    const res = await queryFn(`SELECT version FROM schema_migrations ORDER BY version ASC`);
-    return new Set(res.rows.map(r => r.version));
-  } catch (_) {
-    return new Set();
-  }
+  const exists = await queryFn("SELECT to_regclass('public.schema_migrations') IS NOT NULL AS present");
+  if (exists.rows?.[0]?.present === false) return new Set();
+  if (exists.rows?.[0]?.present !== true) throw Error('MIGRATION_LEDGER_CHECK_FAILED');
+  const res = await queryFn('SELECT version FROM public.schema_migrations ORDER BY version ASC');
+  return new Set(res.rows.map(r => r.version));
 }
 
 /**
@@ -271,106 +269,62 @@ function parseDownSql(content) {
  * NUNCA chamado no fluxo normal de inicialização do backend.
  */
 async function runPendingMigrations(queryFn, { withTransactionFn } = {}) {
+  if (typeof withTransactionFn !== 'function') throw Error('MIGRATION_PINNED_TRANSACTION_REQUIRED');
   const migrationsDir = path.resolve(__dirname, '../migrations');
   if (!fs.existsSync(migrationsDir)) return { applied: [] };
-
-  await ensureSchemaMigrationsTable(queryFn);
-  const appliedSet = await getAppliedMigrations(queryFn);
-
   const files = fs.readdirSync(migrationsDir).filter(f => ADMIN_MIGRATIONS.has(f)).sort();
-  const newlyApplied = [];
-
-  for (const file of files) {
-    const version = path.basename(file, '.sql');
-    if (appliedSet.has(version)) {
-      continue;
+  // Only reviewed 001-003 are admitted. Remove the known outer wrapper of
+  // 003, not arbitrary SQL tokens; the pinned transaction owns COMMIT.
+  const plan = files.map(file => {
+    let sql = parseUpSql(fs.readFileSync(path.join(migrationsDir, file), 'utf8')).trim();
+    if (file === '003_connection_monotonic_revisions.sql') {
+      if (!/^BEGIN;\s/i.test(sql) || !/COMMIT;\s*$/i.test(sql))
+        throw Error('MIGRATION_WRAPPER_CHANGED');
+      sql = sql.replace(/^BEGIN;\s*/i, '').replace(/COMMIT;\s*$/i, '').trim();
     }
-
-    console.log(`[MIGRATION] Aplicando versão: ${version}...`);
-    const sqlContent = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-    const upSql = parseUpSql(sqlContent);
-
-    const statements = upSql
-      .split(';')
-      .map(s => s.trim())
-      .filter(s => s.length > 0);
-
-    const executeInTx = async (tx) => {
-      for (const stmt of statements) {
-        await tx(stmt);
-      }
-      await tx(`INSERT INTO schema_migrations (version) VALUES ($1)`, [version]);
-    };
-
-    if (typeof withTransactionFn === 'function') {
-      await withTransactionFn(executeInTx);
-    } else {
-      await queryFn('BEGIN');
-      try {
-        await executeInTx(queryFn);
-        await queryFn('COMMIT');
-      } catch (err) {
-        await queryFn('ROLLBACK').catch(() => {});
-        throw err;
-      }
+    if (!sql || /^(?:BEGIN|COMMIT|ROLLBACK|END|START TRANSACTION)\s*;/im.test(sql))
+      throw Error('MIGRATION_UNEXPECTED_TRANSACTION_CONTROL');
+    return {version:path.basename(file,'.sql'),sql};
+  });
+  return withTransactionFn(async tx => {
+    // Serialize all administrative schema writes, including rollback.
+    await tx("SELECT pg_advisory_xact_lock(187654321, 20261206)");
+    await ensureSchemaMigrationsTable(tx);
+    const applied = await getAppliedMigrations(tx);
+    const newlyApplied = [];
+    for (const item of plan) {
+      if (applied.has(item.version)) continue;
+      // Simple-query protocol handles complete reviewed SQL, including
+      // semicolons in literals. No manual SQL splitting.
+      await tx(item.sql);
+      await tx('INSERT INTO public.schema_migrations (version) VALUES ($1)', [item.version]);
+      newlyApplied.push(item.version);
     }
-
-    newlyApplied.push(version);
-    console.log(`[MIGRATION] Versão ${version} aplicada e registrada com sucesso.`);
-  }
-
-  return { applied: newlyApplied };
+    return {applied:newlyApplied};
+  });
 }
 
 /**
- * Executa rollback de uma migração específica registrada em schema_migrations.
+ * Only explicitly reviewed executable DOWN blocks are accepted.
+ * Existing commented rollback instructions remain documentation.
  */
 async function rollbackMigration(queryFn, targetVersion, { withTransactionFn } = {}) {
-  const migrationsDir = path.resolve(__dirname, '../migrations');
   const file = `${targetVersion}.sql`;
-  if (!ADMIN_MIGRATIONS.has(file)) {
-    throw new Error('MIGRATION_NOT_ADMIN_APPROVED');
-  }
-  const filePath = path.join(migrationsDir, file);
-
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`Arquivo de migração não encontrado para versão: ${targetVersion}`);
-  }
-
-  const sqlContent = fs.readFileSync(filePath, 'utf8');
-  const downSql = parseDownSql(sqlContent);
-  if (!downSql.trim()) {
-    throw new Error(`Migração ${targetVersion} não possui instruções de reversão (-- DOWN:)`);
-  }
-
-  console.log(`[MIGRATION] Revertendo versão: ${targetVersion}...`);
-  const statements = downSql
-    .split(';')
-    .map(s => s.trim())
-    .filter(s => s.length > 0);
-
-  const executeInTx = async (tx) => {
-    for (const stmt of statements) {
-      await tx(stmt);
-    }
-    await tx(`DELETE FROM schema_migrations WHERE version = $1`, [targetVersion]);
-  };
-
-  if (typeof withTransactionFn === 'function') {
-    await withTransactionFn(executeInTx);
-  } else {
-    await queryFn('BEGIN');
-    try {
-      await executeInTx(queryFn);
-      await queryFn('COMMIT');
-    } catch (err) {
-      await queryFn('ROLLBACK').catch(() => {});
-      throw err;
-    }
-  }
-
-  console.log(`[MIGRATION] Versão ${targetVersion} revertida com sucesso.`);
-  return { rolledBack: targetVersion };
+  if (!ADMIN_MIGRATIONS.has(file)) throw Error('MIGRATION_NOT_ADMIN_APPROVED');
+  if (typeof withTransactionFn !== 'function') throw Error('MIGRATION_PINNED_TRANSACTION_REQUIRED');
+  const filePath = path.resolve(__dirname, '../migrations', file);
+  const sql = parseDownSql(fs.readFileSync(filePath, 'utf8')).trim();
+  if (!sql) throw Error('MIGRATION_NO_EXECUTABLE_DOWN');
+  if (/^(?:BEGIN|COMMIT|ROLLBACK|END|START TRANSACTION)\s*;/im.test(sql))
+    throw Error('MIGRATION_UNEXPECTED_TRANSACTION_CONTROL');
+  return withTransactionFn(async tx => {
+    await tx("SELECT pg_advisory_xact_lock(187654321, 20261206)");
+    const applied = await getAppliedMigrations(tx);
+    if (!applied.has(targetVersion)) throw Error('MIGRATION_NOT_APPLIED');
+    await tx(sql);
+    await tx('DELETE FROM public.schema_migrations WHERE version=$1',[targetVersion]);
+    return {rolledBack:targetVersion};
+  });
 }
 
 module.exports = {
