@@ -12,14 +12,14 @@ const deny=(code,statusCode=409)=>({success:false,code,statusCode});
 const validMessage=id=>typeof id==='string'&&id.length>0&&id.length<=256&&!/[\u0000-\u001f\u007f]/.test(id);
 const one=(r,code)=>{if(r.rowCount!==1)throw Error(code);return r.rows?.[0];};
 
-async function terminalize(tx,{messageId,objectKey,reason,actor,peer}){
+async function terminalize(tx,{messageId,objectKey,reason,actor,peer,pairRevocation=false}){
   const p=(await tx(
     'SELECT * FROM public.message_r2_objects WHERE message_id=$1 FOR UPDATE',[messageId]
   )).rows[0];
   if(!p||p.r2_winner_attach_mode!==true||p.state!=='ATTACHED')
     return deny('R2_WINNER_PARENT_NOT_ATTACHED',404);
   if(reason==='DELIVERED'&&(actor!==p.recipient_identity||peer!==p.sender_identity)||
-     reason==='CANCELLED'&&(actor!==p.sender_identity||peer!==p.recipient_identity))
+     reason==='CANCELLED'&&!pairRevocation&&(actor!==p.sender_identity||peer!==p.recipient_identity))
     return deny('R2_TERMINAL_NOT_OWNER',403);
   const w=(await tx(
     `SELECT w.object_key,w.generation FROM public.message_r2_winning_attempts w
@@ -55,6 +55,7 @@ async function terminalize(tx,{messageId,objectKey,reason,actor,peer}){
      m.delivery_state!=='PENDING'||m.is_delivered!==false||m.is_cancelled===true||
      typeof m.ciphertext_payload!=='string'||!m.ciphertext_payload.startsWith('ENC_ECDH:')||
      typeof m.active!=='boolean')return deny('R2_TERMINAL_INVALID_ENVELOPE');
+  if(pairRevocation)reason=m.active?'CANCELLED':'EXPIRED';
   if(reason==='EXPIRED'?m.active:!m.active)
     return deny(reason==='EXPIRED'?'NOT_EXPIRED':'EXPIRED',reason==='EXPIRED'?409:410);
   // Winner selection already sealed PUT. Do not rewrite the immutable fence.
@@ -103,4 +104,31 @@ async function expireWinningR2Media({withTransaction,messageId}={}){
   if(!validMessage(messageId))return deny('INVALID_ARGUMENT',400);
   return withTransaction(tx=>terminalize(tx,{messageId,reason:'EXPIRED'}));
 }
-module.exports={acknowledgeWinningR2Media,cancelWinningR2Media,expireWinningR2Media};
+// Internal only: caller must have deleted the bilateral connection in this
+// SAME transaction. No HTTP input may select this path.
+async function retireRevokedPairWinners({tx,identityA,identityB}={}){
+  if(typeof tx!=='function'||! /^[A-F0-9]{16}$/.test(identityA||'')||
+     ! /^[A-F0-9]{16}$/.test(identityB||'')||identityA===identityB)
+    throw new TypeError('Trusted revoked pair required');
+  const pair=await tx(
+    `SELECT 1 FROM public.connections
+      WHERE (LOWER(from_identity)=LOWER($1) AND LOWER(to_identity)=LOWER($2))
+         OR (LOWER(from_identity)=LOWER($2) AND LOWER(to_identity)=LOWER($1)) FOR SHARE`,
+    [identityA,identityB]);
+  if(pair.rowCount!==0)throw Error('R2_PAIR_NOT_REVOKED');
+  const pending=await tx(
+    `SELECT p.message_id FROM public.message_r2_objects p
+      JOIN public.e2ee_messages m ON m.id=p.message_id
+      WHERE p.r2_winner_attach_mode IS TRUE AND p.state='ATTACHED'
+        AND ((p.sender_identity=$1 AND p.recipient_identity=$2)
+          OR (p.sender_identity=$2 AND p.recipient_identity=$1))
+      ORDER BY p.message_id FOR UPDATE OF p`,[identityA,identityB]);
+  let retired=0;
+  for(const row of pending.rows){
+    const result=await terminalize(tx,{messageId:row.message_id,reason:'CANCELLED',pairRevocation:true});
+    if(!result.success)throw Error('R2_PAIR_TERMINALIZATION_FAILED:'+result.code);
+    if(!result.duplicate)retired++;
+  }
+  return retired;
+}
+module.exports={acknowledgeWinningR2Media,cancelWinningR2Media,expireWinningR2Media,retireRevokedPairWinners};
