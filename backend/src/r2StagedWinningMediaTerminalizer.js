@@ -1,6 +1,6 @@
 'use strict';
 
-// 30Y-E3, PREPARE ONLY. No server imports, routes, storage calls or GC.
+// 30Y-E3, PREPARE ONLY. Server UNMARK integration is opt-in; no storage calls or GC.
 // ACK must follow durable encrypted client persistence. Expiry is trusted
 // worker-only. A retirement intent is NOT physical deletion authorization.
 const {executeAuthenticatedR2Action}=require('./r2ActionAuth');
@@ -42,8 +42,11 @@ async function terminalize(tx,{messageId,objectKey,reason,actor,peer,pairRevocat
     [w.object_key,messageId,w.generation]
   )).rows[0];
   if(intent){
-    if(intent.reason!==reason)return deny(intent.reason,410);
-    return {success:true,state:reason,duplicate:true,acknowledged:reason==='DELIVERED'};
+    if(!['DELIVERED','EXPIRED','CANCELLED'].includes(intent.reason))throw Error('R2_WINNER_INVALID_TERMINAL_INTENT');
+    // A concurrent expiry may have committed while pair selection waited
+    // on the parent lock. Preserve the existing outcome; never overwrite it.
+    if(!pairRevocation&&intent.reason!==reason)return deny(intent.reason,410);
+    return {success:true,state:intent.reason,duplicate:true,acknowledged:intent.reason==='DELIVERED'};
   }
   const receipt=await tx('SELECT state FROM public.message_delivery_receipts WHERE message_id=$1',[messageId]);
   if(receipt.rowCount!==0)throw Error('R2_TERMINAL_RECEIPT_WITHOUT_INTENT');
