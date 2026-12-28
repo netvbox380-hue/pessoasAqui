@@ -81,6 +81,11 @@ const wss = new WebSocket.Server({ server });
 
 const PORT = process.env.PORT || 3000;
 
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
@@ -92,6 +97,7 @@ initDatabase();
 app.get(['/recover','/recover/'], (req,res)=>{
   res.set('Cache-Control','no-store, private');
   res.set('Referrer-Policy','no-referrer');
+  res.set('X-Frame-Options','DENY');
   res.set('Content-Security-Policy',
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
   res.sendFile(path.join(__dirname,'../public/recover/index.html'));
@@ -350,6 +356,11 @@ const clientMessageRate = new Map();
 function checkRateLimit(identity, isStream) {
   if (!identity) return true;
   const now = Date.now();
+  if (clientMessageRate.size > 5000) {
+    for (const [key, entry] of clientMessageRate.entries()) {
+      if (now - entry.windowStart > 60000) clientMessageRate.delete(key);
+    }
+  }
   const maxAllowed = isStream ? 120 : 25;
   const rateKey = isStream ? `${identity}_stream` : identity;
   let rate = clientMessageRate.get(rateKey);
@@ -1431,14 +1442,23 @@ app.post('/api/presence/visibility', async (req, res) => {
   if (entry.visible === visibility) return res.json({ success: true, visible: visibility });
   entry.visible = visibility;
   if (visibility) entry.lastSeen = Date.now();
+  const openPeers = [];
   for (const [peerId, client] of activeSockets.entries()) {
-    if (peerId === key || client.readyState !== WebSocket.OPEN) continue;
+    if (peerId !== key && client.readyState === WebSocket.OPEN) {
+      openPeers.push([peerId, client]);
+    }
+  }
+  if (openPeers.length > 0) {
     try {
-      const relationship = await getConnectionStatus(identity, peerId);
-      if (!relationship.isMutual) continue;
-      client.send(JSON.stringify(visibility
-        ? { type: 'PEER_ONLINE', peer: { ...entry, isMutual: true } }
-        : { type: 'PEER_OFFLINE', identityHash: identity }));
+      const statuses = await getConnectionStatusesForPeers(identity, openPeers.map(([peerId]) => peerId));
+      for (const [peerId, client] of openPeers) {
+        if (client.readyState !== WebSocket.OPEN) continue;
+        const relationship = statuses.get(keyId(peerId));
+        if (!relationship?.isMutual) continue;
+        client.send(JSON.stringify(visibility
+          ? { type: 'PEER_ONLINE', peer: { ...entry, isMutual: true } }
+          : { type: 'PEER_OFFLINE', identityHash: identity }));
+      }
     } catch (err) {
       console.warn('[Presence] Falha na publicação de visibilidade:', err.message);
     }
@@ -2469,7 +2489,7 @@ app.post('/api/invites/redeem', async (req, res) => {
 
   if (inviteDbRequired) {
     try {
-      const sKey = await query('SELECT public_key_spki FROM identity_key_bindings WHERE identity_id = $1', [sender]);
+      const sKey = await query('SELECT public_key_spki, generation FROM identity_key_bindings WHERE identity_id = $1', [sender]);
       if (sKey && sKey.rows && sKey.rows.length > 0) {
         senderPublicKey = sKey.rows[0].public_key_spki;
         senderGeneration = Number(sKey.rows[0].generation || 1);
@@ -2485,9 +2505,9 @@ app.post('/api/invites/redeem', async (req, res) => {
     }
   } else {
     if (typeof registeredDevicePublicKeys !== 'undefined' && registeredDevicePublicKeys) {
-      senderPublicKey = registeredDevicePublicKeys.get(sender) || null;
+      senderPublicKey = registeredDevicePublicKeys.get(kSender) || registeredDevicePublicKeys.get(sender) || null;
       if (!receiverPublicKey) {
-        receiverPublicKey = registeredDevicePublicKeys.get(receiver) || null;
+        receiverPublicKey = registeredDevicePublicKeys.get(kReceiver) || registeredDevicePublicKeys.get(receiver) || null;
       }
     }
   }
@@ -2545,6 +2565,7 @@ app.get('/invite', (req, res) => {
   res.set('Cache-Control', 'no-store, max-age=0');
   res.set('Referrer-Policy', 'no-referrer');
   res.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
+  res.set('X-Frame-Options', 'DENY');
   const { id, token, sender, alias, fallback, sig, exp } = req.query;
   const safeAlias = String(alias || 'Alguém').slice(0, 64)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -2987,6 +3008,11 @@ const adminLoginAttempts = new Map(); // ip -> { count, lockedUntil }
 app.post('/admin/api/login', (req, res) => {
   const clientIp = req.ip || req.headers['x-forwarded-for'] || req.connection?.remoteAddress || 'unknown';
   const now = Date.now();
+  if (adminLoginAttempts.size > 5000) {
+    for (const [ip, rec] of adminLoginAttempts.entries()) {
+      if (rec.lockedUntil <= now) adminLoginAttempts.delete(ip);
+    }
+  }
   const attempt = adminLoginAttempts.get(clientIp);
 
   if (attempt && attempt.lockedUntil > now) {
@@ -3025,15 +3051,20 @@ app.post('/admin/api/login', (req, res) => {
 app.get('/admin/api/stats', requireAdminAuth, async (req, res) => {
   if(process.env.DATABASE_URL&&!isPostgres())return res.status(503).json({error:'Banco administrativo indisponível.'});
   let totalIdentities = localStore.identities.size;
+  let pendingReports = localStore.moderationReports.filter(r => r.status === 'PENDING').length;
+  let openTickets = localStore.supportTickets.filter(t => t.status === 'OPEN').length;
   if (isPostgres()) {
     try {
-      const countRes = await query('SELECT COUNT(*) as count FROM identities');
-      totalIdentities = parseInt(countRes.rows[0]?.count || 0, 10);
+      const [idRes, repRes, tktRes] = await Promise.all([
+        query('SELECT COUNT(*) as count FROM identities'),
+        query(`SELECT COUNT(*) as count FROM moderation_reports WHERE status = 'PENDING'`),
+        query(`SELECT COUNT(*) as count FROM support_tickets WHERE status = 'OPEN'`)
+      ]);
+      totalIdentities = parseInt(idRes.rows[0]?.count || 0, 10);
+      pendingReports = parseInt(repRes.rows[0]?.count || 0, 10);
+      openTickets = parseInt(tktRes.rows[0]?.count || 0, 10);
     } catch (_) {}
   }
-
-  const pendingReports = localStore.moderationReports.filter(r => r.status === 'PENDING').length;
-  const openTickets = localStore.supportTickets.filter(t => t.status === 'OPEN').length;
 
   res.json({
     onlineSockets: activeSockets.size,
@@ -3390,19 +3421,9 @@ app.get('/admin/api/security/:id',requireAdminAuth,async(req,res)=>{
 app.get('/admin/api/users', requireAdminAuth, async (req, res) => {
   if(process.env.DATABASE_URL&&!isPostgres())return res.status(503).json({error:'Banco administrativo indisponível.'});
   const usersList = [];
-  for (const [id, idData] of localStore.identities.entries()) {
-    const k = keyId(id);
-    usersList.push({
-      identity: id,
-      alias: idData.alias || 'Eu',
-      isOnline: activeSockets.has(k),
-      isBanned: bannedIdentities.has(k)
-    });
-  }
-
-  if (isPostgres() && usersList.length === 0) {
+  if (isPostgres()) {
     try {
-      const dbRes = await query(`SELECT id, alias, is_banned, created_at FROM identities LIMIT 100`);
+      const dbRes = await query(`SELECT id, alias, is_banned, created_at FROM identities ORDER BY created_at DESC LIMIT 100`);
       for (const row of dbRes.rows) {
         usersList.push({
           identity: row.id,
@@ -3411,7 +3432,19 @@ app.get('/admin/api/users', requireAdminAuth, async (req, res) => {
           isBanned: row.is_banned || bannedIdentities.has(keyId(row.id))
         });
       }
-    } catch (_) {}
+      return res.json({ success: true, users: usersList });
+    } catch (_) {
+      return res.status(503).json({ error: 'Falha ao consultar usuários no banco.' });
+    }
+  }
+  for (const [id, idData] of localStore.identities.entries()) {
+    const k = keyId(id);
+    usersList.push({
+      identity: id,
+      alias: idData.alias || 'Eu',
+      isOnline: activeSockets.has(k),
+      isBanned: bannedIdentities.has(k)
+    });
   }
 
   res.json({ success: true, users: usersList });

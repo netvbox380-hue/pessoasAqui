@@ -98,6 +98,36 @@ async function main() {
   console.log(`URL Sanitizada:    ${targetInfo.sanitizedUrl}`);
   console.log('-------------------------------------------------------------------------');
 
+  // Validação de autorização ANTES de abrir conexão ou consultar banco remoto/produção.
+  if (isRollback && !targetRollbackVersion) {
+    console.error('ERRO: Informe a versão para rollback. Ex: --rollback 002_add_is_cancelled_to_e2ee_messages');
+    process.exit(1);
+  }
+  if ((isApply || isRollback) && targetInfo.isProduction) {
+    const confirmFlag = args.find(a => a.startsWith('--confirm-remote-target='));
+    const confirmedTarget = confirmFlag ? confirmFlag.split('=')[1] : null;
+    const hasOwnerAuth = args.includes('--confirm-owner-authorization');
+
+    const targetMatches = confirmedTarget && (
+      confirmedTarget.toLowerCase() === targetInfo.hostname.toLowerCase() ||
+      confirmedTarget.toLowerCase() === targetInfo.dbName.toLowerCase()
+    );
+
+    if (!targetMatches || !hasOwnerAuth) {
+      if (isApply) {
+        console.error('\nSEGURANÇA BLOQUEANTE: O banco detectado é um ambiente remoto ou de produção!');
+        console.error('Nenhuma migração DDL pode ser executada sem autorização expressa do proprietário.');
+        console.error('Para executar conscientemente em produção, informe as duas flags obrigatórias:');
+        console.error(`  --confirm-remote-target=${targetInfo.hostname}`);
+        console.error('  --confirm-owner-authorization');
+      } else {
+        console.error('\nSEGURANÇA BLOQUEANTE: Reversão em ambiente remoto/produção requer autorização expressa do proprietário.');
+        console.error(`  --confirm-remote-target=${targetInfo.hostname} --confirm-owner-authorization`);
+      }
+      process.exit(2);
+    }
+  }
+
   const pool = new Pool({ connectionString });
 
   try {

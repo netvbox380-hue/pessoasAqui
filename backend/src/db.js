@@ -249,6 +249,7 @@ async function withTransaction(work) {
     throw new Error('PostgreSQL transacional indisponível');
   }
   const client = await pool.connect();
+  let discard = false;
   try {
     await client.query('BEGIN');
     const result = await work((sql, params = []) => client.query(sql, params));
@@ -256,12 +257,13 @@ async function withTransaction(work) {
     return result;
   } catch (error) {
     if (isFatalDbError(error)) {
+      discard = true;
       tripCircuitBreaker(error);
     }
-    try { await client.query('ROLLBACK'); } catch (_) {}
+    try { await client.query('ROLLBACK'); } catch (_) { discard = true; }
     throw error;
   } finally {
-    client.release();
+    client.release(discard);
   }
 }
 
