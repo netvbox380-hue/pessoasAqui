@@ -34,10 +34,11 @@ open class PessoasAquiNetworkClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private var activeWebSocket: WebSocket? = null
-    private var isWsConnected = false
+    @Volatile private var isWsConnected = false
     val isWebSocketConnected: Boolean get() = isWsConnected
 
-    private var shouldReconnect = true
+    @Volatile private var shouldReconnect = true
+    private val reconnectScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastIdentityHash: String? = null
     private var lastAlias: String? = null
     private var lastIntent: String? = null
@@ -64,26 +65,31 @@ open class PessoasAquiNetworkClient(
 
     private fun scheduleReconnect() {
         if (!shouldReconnect) return
+        if (!reconnectScheduled.compareAndSet(false, true)) return
         CoroutineScope(Dispatchers.IO).launch {
-            delay(4000)
-            if (!isWsConnected && shouldReconnect) {
-                val id = lastIdentityHash ?: return@launch
-                startRealtimeSocket(
-                    myIdentityHash = id,
-                    myAlias = lastAlias ?: "Eu",
-                    myIntent = lastIntent ?: "QUERO_CONVERSAR",
-                    onE2eeMessageReceived = lastOnE2ee ?: { _, _, _, _ -> },
-                    onSessionRevoked = lastOnRevoked ?: {},
-                    onPresenceSync = lastOnPresenceSync,
-                    onPeerOnline = lastOnPeerOnline,
-                    onPeerOffline = lastOnPeerOffline,
-                    onMutualConnection = lastOnMutualConnection,
-                    onMutualConnectionBroken = lastOnMutualConnectionBroken,
-                    onConnectionRevisionEvent = lastOnConnectionRevisionEvent,
-                    onPeerMarkedYou = lastOnPeerMarkedYou,
-                    myPublicKeyBase64 = lastPublicKeyBase64,
-                    signChallenge = lastSignChallenge
-                )
+            try {
+                delay(4000)
+                if (!isWsConnected && shouldReconnect) {
+                    val id = lastIdentityHash ?: return@launch
+                    startRealtimeSocket(
+                        myIdentityHash = id,
+                        myAlias = lastAlias ?: "Eu",
+                        myIntent = lastIntent ?: "QUERO_CONVERSAR",
+                        onE2eeMessageReceived = lastOnE2ee ?: { _, _, _, _ -> },
+                        onSessionRevoked = lastOnRevoked ?: {},
+                        onPresenceSync = lastOnPresenceSync,
+                        onPeerOnline = lastOnPeerOnline,
+                        onPeerOffline = lastOnPeerOffline,
+                        onMutualConnection = lastOnMutualConnection,
+                        onMutualConnectionBroken = lastOnMutualConnectionBroken,
+                        onConnectionRevisionEvent = lastOnConnectionRevisionEvent,
+                        onPeerMarkedYou = lastOnPeerMarkedYou,
+                        myPublicKeyBase64 = lastPublicKeyBase64,
+                        signChallenge = lastSignChallenge
+                    )
+                }
+            } finally {
+                reconnectScheduled.set(false)
             }
         }
     }
@@ -562,6 +568,7 @@ open class PessoasAquiNetworkClient(
         val request = Request.Builder().url(wsUrl).build()
         activeWebSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (activeWebSocket !== webSocket) return
                 isWsConnected = false // Aguardar AUTH_SUCCESS do servidor
                 val authNonce = java.util.UUID.randomUUID().toString()
                 val authSignature = signChallenge?.invoke("$myIdentityHash:$authNonce".toByteArray(Charsets.UTF_8))
@@ -581,6 +588,7 @@ open class PessoasAquiNetworkClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (activeWebSocket !== webSocket) return
                 try {
                     val obj = JSONObject(text)
                     when (obj.optString("type")) {
@@ -766,17 +774,21 @@ open class PessoasAquiNetworkClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (activeWebSocket !== webSocket) return
                 isWsConnected = false
-                if (activeWebSocket === webSocket) activeWebSocket = null
-                if (code != 1000) {
+                activeWebSocket = null
+                if (code != 1000 && shouldReconnect) {
                     scheduleReconnect()
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (activeWebSocket !== webSocket) return
                 isWsConnected = false
-                if (activeWebSocket === webSocket) activeWebSocket = null
-                scheduleReconnect()
+                activeWebSocket = null
+                if (shouldReconnect) {
+                    scheduleReconnect()
+                }
             }
         })
     }
@@ -1673,11 +1685,14 @@ open class PessoasAquiNetworkClient(
     }
 
     fun disconnectSocket() {
-        try {
-            activeWebSocket?.close(1000, "App closed")
-        } catch (_: Exception) {}
+        shouldReconnect = false
+        reconnectScheduled.set(false)
+        val previous = activeWebSocket
         activeWebSocket = null
         isWsConnected = false
+        try {
+            previous?.close(1000, "App closed")
+        } catch (_: Exception) {}
     }
 }
 

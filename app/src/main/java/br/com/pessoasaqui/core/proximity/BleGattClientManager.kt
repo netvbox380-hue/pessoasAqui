@@ -8,7 +8,9 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
+import android.os.Build
 import java.nio.ByteBuffer
 import java.security.KeyPair
 import java.util.UUID
@@ -211,6 +213,10 @@ class BleGattClientManager(
         val success = driver.connect(deviceAddress, autoConnect, clientCallback)
         if (!success) {
             transitionTo(ConnectionState.DISCONNECTED)
+            connectedDeviceAddress = null
+            transmissionQueue.clear()
+            isWriting.set(false)
+            currentRetryCount = 0
             onErrorListener?.invoke("Falha ao iniciar chamada connectGatt para $deviceAddress")
         }
         return success
@@ -223,6 +229,10 @@ class BleGattClientManager(
     fun disconnect() {
         driver.disconnect()
         transitionTo(ConnectionState.DISCONNECTED)
+        connectedDeviceAddress = null
+        transmissionQueue.clear()
+        isWriting.set(false)
+        currentRetryCount = 0
     }
 
     /**
@@ -539,6 +549,7 @@ class BleGattClientManager(
             if (session != null && !session.isExpired(System.currentTimeMillis())) {
                 try {
                     val envelope = result.payload
+                    require(envelope.size >= 12 + 16) { "Envelope criptográfico truncado" }
                     val seqBytes = ByteBuffer.wrap(envelope, 4, 8)
                     val sequence = seqBytes.long
 
@@ -687,8 +698,14 @@ class BleGattClientManager(
         override fun writeDescriptor(descUuid: UUID, value: ByteArray): Boolean = try {
             val desc = txChar?.getDescriptor(descUuid)
             if (desc != null) {
-                desc.value = value
-                bluetoothGatt?.writeDescriptor(desc) == true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    bluetoothGatt?.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    desc.value = value
+                    @Suppress("DEPRECATION")
+                    bluetoothGatt?.writeDescriptor(desc) == true
+                }
             } else false
         } catch (_: Exception) {
             false
@@ -698,9 +715,15 @@ class BleGattClientManager(
         override fun writeCharacteristic(charUuid: UUID, value: ByteArray, writeType: Int): Boolean = try {
             val ch = if (charUuid == CHAR_RX_UUID) rxChar else null
             if (ch != null) {
-                ch.writeType = writeType
-                ch.value = value
-                bluetoothGatt?.writeCharacteristic(ch) == true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    bluetoothGatt?.writeCharacteristic(ch, value, writeType) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    ch.writeType = writeType
+                    @Suppress("DEPRECATION")
+                    ch.value = value
+                    @Suppress("DEPRECATION")
+                    bluetoothGatt?.writeCharacteristic(ch) == true
+                }
             } else false
         } catch (_: Exception) {
             false

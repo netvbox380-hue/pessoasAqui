@@ -10,7 +10,9 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
+import android.os.Build
 import java.nio.ByteBuffer
 import java.security.KeyPair
 import java.util.UUID
@@ -715,8 +717,14 @@ class BleGattServerManager(
             if (characteristicUuid != CHAR_TX_UUID) return false
             val charToNotify = txChar ?: return false
             return try {
-                charToNotify.value = value
-                gattServer?.notifyCharacteristicChanged(device, charToNotify, confirm) == true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gattServer?.notifyCharacteristicChanged(device, charToNotify, confirm, value) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    charToNotify.value = value
+                    @Suppress("DEPRECATION")
+                    gattServer?.notifyCharacteristicChanged(device, charToNotify, confirm) == true
+                }
             } catch (_: Exception) {
                 false
             }
